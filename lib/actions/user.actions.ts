@@ -1,295 +1,261 @@
-'use server';
+"use server";
 
-import { ID, Query } from "node-appwrite";
-import { createAdminClient, createSessionClient } from "../appwrite";
 import { cookies } from "next/headers";
-import { encryptId, extractCustomerIdFromUrl, parseStringify } from "../utils";
-import { CountryCode, ProcessorTokenCreateRequest, ProcessorTokenCreateRequestProcessorEnum, Products } from "plaid";
-
-import { plaidClient } from '@/lib/plaid';
 import { revalidatePath } from "next/cache";
-import { addFundingSource, createDwollaCustomer } from "./dwolla.actions";
+import { redirect } from "next/navigation";
+import {
+  getUserByEmail,
+  getUserById,
+  createUser,
+  validatePassword,
+  createSession,
+  getSessionUserId,
+  deleteSession,
+  getBanksByUserId,
+  getBankById,
+  getBankByAccountId as getBankByAccountIdFromStore,
+  createBankAccountLocal,
+  addAccountData,
+} from "../localStore";
+import { parseStringify, encryptId } from "../utils";
 
-const {
-  APPWRITE_DATABASE_ID: DATABASE_ID,
-  APPWRITE_USER_COLLECTION_ID: USER_COLLECTION_ID,
-  APPWRITE_BANK_COLLECTION_ID: BANK_COLLECTION_ID,
-} = process.env;
-
-export const getUserInfo = async ({ userId }: getUserInfoProps) => {
-  try {
-    const { database } = await createAdminClient();
-
-    const user = await database.listDocuments(
-      DATABASE_ID!,
-      USER_COLLECTION_ID!,
-      [Query.equal('userId', [userId])]
-    )
-
-    return parseStringify(user.documents[0]);
-  } catch (error) {
-    console.log(error)
-  }
-}
-
-export const signIn = async ({ email, password }: signInProps) => {
-  try {
-    const { account } = await createAdminClient();
-    const session = await account.createEmailPasswordSession(email, password);
-
-    cookies().set("appwrite-session", session.secret, {
-      path: "/",
-      httpOnly: true,
-      sameSite: "strict",
-      secure: true,
-    });
-
-    const user = await getUserInfo({ userId: session.userId }) 
-
-    return parseStringify(user);
-  } catch (error) {
-    console.error('Error', error);
-  }
-}
-
+// ===== 用户注册 =====
 export const signUp = async ({ password, ...userData }: SignUpParams) => {
-  const { email, firstName, lastName } = userData;
-  
-  let newUserAccount;
-
   try {
-    const { account, database } = await createAdminClient();
-
-    newUserAccount = await account.create(
-      ID.unique(), 
-      email, 
-      password, 
-      `${firstName} ${lastName}`
-    );
-
-    if(!newUserAccount) throw new Error('Error creating user')
-
-    const dwollaCustomerUrl = await createDwollaCustomer({
-      ...userData,
-      type: 'personal'
-    })
-
-    if(!dwollaCustomerUrl) throw new Error('Error creating Dwolla customer')
-
-    const dwollaCustomerId = extractCustomerIdFromUrl(dwollaCustomerUrl);
-
-    const newUser = await database.createDocument(
-      DATABASE_ID!,
-      USER_COLLECTION_ID!,
-      ID.unique(),
-      {
-        ...userData,
-        userId: newUserAccount.$id,
-        dwollaCustomerId,
-        dwollaCustomerUrl
-      }
-    )
-
-    const session = await account.createEmailPasswordSession(email, password);
-
-    cookies().set("appwrite-session", session.secret, {
-      path: "/",
-      httpOnly: true,
-      sameSite: "strict",
-      secure: true,
-    });
-
-    return parseStringify(newUser);
-  } catch (error) {
-    console.error('Error', error);
-  }
-}
-
-export async function getLoggedInUser() {
-  try {
-    const { account } = await createSessionClient();
-    const result = await account.get();
-
-    const user = await getUserInfo({ userId: result.$id})
-
-    return parseStringify(user);
-  } catch (error) {
-    console.log(error)
-    return null;
-  }
-}
-
-export const logoutAccount = async () => {
-  try {
-    const { account } = await createSessionClient();
-
-    cookies().delete('appwrite-session');
-
-    await account.deleteSession('current');
-  } catch (error) {
-    return null;
-  }
-}
-
-export const createLinkToken = async (user: User) => {
-  try {
-    const tokenParams = {
-      user: {
-        client_user_id: user.$id
-      },
-      client_name: `${user.firstName} ${user.lastName}`,
-      products: ['auth'] as Products[],
-      language: 'en',
-      country_codes: ['US'] as CountryCode[],
+    // 检查邮箱是否已注册
+    const existingUser = getUserByEmail(userData.email);
+    if (existingUser) {
+      console.error("Email already registered");
+      return null;
     }
 
-    const response = await plaidClient.linkTokenCreate(tokenParams);
+    // 在本地存储中创建用户
+    const newUser = createUser({
+      firstName: userData.firstName,
+      lastName: userData.lastName,
+      email: userData.email,
+      password,
+    });
 
-    return parseStringify({ linkToken: response.data.link_token })
+    // 创建登录会话
+    const sessionId = createSession(newUser.userId);
+
+    cookies().set("appwrite-session", sessionId, {
+      path: "/",
+      httpOnly: true,
+      sameSite: "lax",
+      secure: false,
+    });
+
+    redirect("/");
   } catch (error) {
-    console.log(error);
+    console.error("Error during sign up:", error);
+    return null;
   }
-}
+};
 
-export const createBankAccount = async ({
-  userId,
-  bankId,
-  accountId,
-  accessToken,
-  fundingSourceUrl,
-  shareableId,
-}: createBankAccountProps) => {
+// ===== 用户登录 =====
+export const signIn = async ({ email, password }: signInProps) => {
   try {
-    const { database } = await createAdminClient();
+    console.log("=== signIn called ===", email, password);
 
-    const bankAccount = await database.createDocument(
-      DATABASE_ID!,
-      BANK_COLLECTION_ID!,
-      ID.unique(),
-      {
-        userId,
-        bankId,
-        accountId,
-        accessToken,
-        fundingSourceUrl,
-        shareableId,
-      }
-    )
+    const isValid = validatePassword(email, password);
+    console.log("validatePassword result:", isValid);
 
-    return parseStringify(bankAccount);
+    if (!isValid) {
+      console.error("Invalid email or password");
+      return null;
+    }
+
+    const user = getUserByEmail(email);
+    console.log("getUserByEmail result:", user ? "found" : "NOT FOUND");
+
+    if (!user) return null;
+
+    const sessionId = createSession(user.userId);
+    console.log("sessionId:", sessionId);
+
+    cookies().set("appwrite-session", sessionId, {
+      path: "/",
+      httpOnly: true,
+      sameSite: "lax",
+      secure: false,
+    });
+
+    console.log("cookie set, redirecting...");
+    redirect("/");
   } catch (error) {
-    console.log(error);
+    console.error("Error during sign in:", error);
+    return null;
   }
-}
+};
 
+// ===== 获取当前登录用户 =====
+export const getLoggedInUser = async () => {
+  try {
+    const cookieStore = cookies();
+    const sessionCookie = cookieStore.get("appwrite-session");
+
+    if (!sessionCookie?.value) return null;
+
+    const userId = getSessionUserId(sessionCookie.value);
+    if (!userId) return null;
+
+    const user = getUserById(userId);
+    return user ? parseStringify(user) : null;
+  } catch (error) {
+    console.log("Error getting logged in user:", error);
+    return null;
+  }
+};
+
+// ===== 退出登录 =====
+export const logoutAccount = async () => {
+  try {
+    const cookieStore = cookies();
+    const sessionCookie = cookieStore.get("appwrite-session");
+
+    if (sessionCookie?.value) {
+      deleteSession(sessionCookie.value);
+    }
+
+    cookies().delete("appwrite-session");
+  } catch (error) {
+    return null;
+  }
+};
+
+// ===== 获取用户信息 =====
+export const getUserInfo = async ({ userId }: getUserInfoProps) => {
+  try {
+    const user = getUserById(userId);
+    return user ? parseStringify(user) : null;
+  } catch (error) {
+    console.log("Error getting user info:", error);
+    return null;
+  }
+};
+
+// ===== 创建连接银行的 Link Token（简化版——不再调用 Plaid） =====
+export const createLinkToken = async (user: User) => {
+  // 本地模式下不需要真实的 Plaid link token
+  // AddBankForm 会直接弹出表单，不需要这个
+  return parseStringify({ linkToken: "local_demo_token" });
+};
+
+// ===== 换公开令牌（简化版——不再调用 Plaid） =====
 export const exchangePublicToken = async ({
   publicToken,
   user,
 }: exchangePublicTokenProps) => {
+  // 本地模式下由 AddBankForm 直接调用 createBankAccount
+  // 保留此函数以满足可能的旧引用
+  return parseStringify({ publicTokenExchange: "complete" });
+};
+
+// ===== 创建银行账户记录 =====
+export const createBankAccount = async ({
+  accessToken,
+  userId,
+  accountId,
+  bankId,
+  fundingSourceUrl,
+  shareableId,
+}: createBankAccountProps) => {
   try {
-    // Exchange public token for access token and item ID
-    const response = await plaidClient.itemPublicTokenExchange({
-      public_token: publicToken,
-    });
-
-    const accessToken = response.data.access_token;
-    const itemId = response.data.item_id;
-    
-    // Get account information from Plaid using the access token
-    const accountsResponse = await plaidClient.accountsGet({
-      access_token: accessToken,
-    });
-
-    const accountData = accountsResponse.data.accounts[0];
-
-    // Create a processor token for Dwolla using the access token and account ID
-    const request: ProcessorTokenCreateRequest = {
-      access_token: accessToken,
-      account_id: accountData.account_id,
-      processor: "dwolla" as ProcessorTokenCreateRequestProcessorEnum,
-    };
-
-    const processorTokenResponse = await plaidClient.processorTokenCreate(request);
-    const processorToken = processorTokenResponse.data.processor_token;
-
-     // Create a funding source URL for the account using the Dwolla customer ID, processor token, and bank name
-     const fundingSourceUrl = await addFundingSource({
-      dwollaCustomerId: user.dwollaCustomerId,
-      processorToken,
-      bankName: accountData.name,
-    });
-    
-    // If the funding source URL is not created, throw an error
-    if (!fundingSourceUrl) throw Error;
-
-    // Create a bank account using the user ID, item ID, account ID, access token, funding source URL, and shareableId ID
-    await createBankAccount({
-      userId: user.$id,
-      bankId: itemId,
-      accountId: accountData.account_id,
+    const bankAccount = createBankAccountLocal({
+      userId,
+      bankId,
+      accountId,
       accessToken,
       fundingSourceUrl,
-      shareableId: encryptId(accountData.account_id),
+      shareableId,
     });
 
-    // Revalidate the path to reflect the changes
     revalidatePath("/");
-
-    // Return a success message
-    return parseStringify({
-      publicTokenExchange: "complete",
-    });
+    return parseStringify(bankAccount);
   } catch (error) {
-    console.error("An error occurred while creating exchanging token:", error);
+    console.log("Error creating bank account:", error);
+    return null;
   }
-}
+};
 
+// ===== 获取用户的所有银行 =====
 export const getBanks = async ({ userId }: getBanksProps) => {
   try {
-    const { database } = await createAdminClient();
-
-    const banks = await database.listDocuments(
-      DATABASE_ID!,
-      BANK_COLLECTION_ID!,
-      [Query.equal('userId', [userId])]
-    )
-
-    return parseStringify(banks.documents);
+    const bankList = getBanksByUserId(userId);
+    return parseStringify(bankList);
   } catch (error) {
-    console.log(error)
+    console.log("Error getting banks:", error);
+    return null;
   }
-}
+};
 
+// ===== 获取单个银行（按文档 ID） =====
 export const getBank = async ({ documentId }: getBankProps) => {
   try {
-    const { database } = await createAdminClient();
-
-    const bank = await database.listDocuments(
-      DATABASE_ID!,
-      BANK_COLLECTION_ID!,
-      [Query.equal('$id', [documentId])]
-    )
-
-    return parseStringify(bank.documents[0]);
+    const bank = getBankById(documentId);
+    return bank ? parseStringify(bank) : null;
   } catch (error) {
-    console.log(error)
+    console.log("Error getting bank:", error);
+    return null;
   }
-}
+};
 
-export const getBankByAccountId = async ({ accountId }: getBankByAccountIdProps) => {
+// ===== 获取单个银行（按账户 ID） =====
+export const getBankByAccountId = async ({
+  accountId,
+}: getBankByAccountIdProps) => {
   try {
-    const { database } = await createAdminClient();
-
-    const bank = await database.listDocuments(
-      DATABASE_ID!,
-      BANK_COLLECTION_ID!,
-      [Query.equal('accountId', [accountId])]
-    )
-
-    if(bank.total !== 1) return null;
-
-    return parseStringify(bank.documents[0]);
+    const bank = getBankByAccountIdFromStore(accountId);
+    if (!bank) return null;
+    return parseStringify(bank);
   } catch (error) {
-    console.log(error)
+    console.log("Error getting bank by account ID:", error);
+    return null;
   }
-}
+};
+
+// ===== 添加银行（完整流程：创建账户数据 + 银行记录） =====
+export const addBankComplete = async (params: {
+  bankName: string;
+  accountType: string;
+  initialBalance: number;
+  userId: string;
+}) => {
+  try {
+    const accountId = `local_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const bankId = `item_local_${Date.now()}`;
+    const accessToken = `token_${accountId}`;
+    const fundingSourceUrl = `https://api-sandbox.local/funding-sources/${accountId}`;
+
+    // 在服务端添加账户数据
+    addAccountData(accessToken, {
+      id: accountId,
+      availableBalance: params.initialBalance,
+      currentBalance: params.initialBalance,
+      officialName: params.bankName,
+      mask: accountId.slice(-4),
+      institutionId: "ins_local",
+      name: params.bankName,
+      type: params.accountType,
+      subtype: params.accountType === "depository" ? "savings" : "checking",
+    });
+
+    // 创建银行记录
+    const bankAccount = createBankAccountLocal({
+      userId: params.userId,
+      bankId,
+      accountId,
+      accessToken,
+      fundingSourceUrl,
+      shareableId: btoa(accountId),
+    });
+
+    revalidatePath("/");
+    return parseStringify(bankAccount);
+  } catch (error) {
+    console.log("Error adding bank:", error);
+    return null;
+  }
+};

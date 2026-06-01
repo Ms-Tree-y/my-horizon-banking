@@ -1,84 +1,79 @@
 "use server";
 
 import {
-  ACHClass,
-  CountryCode,
-  TransferAuthorizationCreateRequest,
-  TransferCreateRequest,
-  TransferNetwork,
-  TransferType,
-} from "plaid";
-
-import { plaidClient } from "../plaid";
+  getBanksByUserId,
+  getBankById,
+  getAccountByAccessToken,
+  getInstitution,
+  getTransactionsByAccessToken,
+  getTransactionsByBankId,
+} from "../localStore";
 import { parseStringify } from "../utils";
 
-import { getTransactionsByBankId } from "./transaction.actions";
-import { getBanks, getBank } from "./user.actions";
-
-// Get multiple bank accounts
+// ===== 获取多个银行账户（首页用） =====
 export const getAccounts = async ({ userId }: getAccountsProps) => {
   try {
-    // get banks from db
-    const banks = await getBanks({ userId });
+    const bankList = getBanksByUserId(userId);
 
     const accounts = await Promise.all(
-      banks?.map(async (bank: Bank) => {
-        // get each account info from plaid
-        const accountsResponse = await plaidClient.accountsGet({
-          access_token: bank.accessToken,
-        });
-        const accountData = accountsResponse.data.accounts[0];
+      bankList.map(async (bank: Bank) => {
+        // 从本地存储获取账户信息
+        const accountData = getAccountByAccessToken(bank.accessToken);
 
-        // get institution info from plaid
-        const institution = await getInstitution({
-          institutionId: accountsResponse.data.item.institution_id!,
-        });
+        if (!accountData) return null;
+
+        // 获取银行机构信息
+        const institution = getInstitution(accountData.institutionId);
 
         const account = {
-          id: accountData.account_id,
-          availableBalance: accountData.balances.available!,
-          currentBalance: accountData.balances.current!,
-          institutionId: institution.institution_id,
+          id: accountData.id,
+          availableBalance: accountData.availableBalance,
+          currentBalance: accountData.currentBalance,
+          institutionId: institution ? institution.institution_id : accountData.institutionId,
           name: accountData.name,
-          officialName: accountData.official_name,
-          mask: accountData.mask!,
+          officialName: accountData.officialName,
+          mask: accountData.mask,
           type: accountData.type as string,
-          subtype: accountData.subtype! as string,
-          appwriteItemId: bank.$id,
-          sharaebleId: bank.shareableId,
+          subtype: accountData.subtype as string,
+          appwriteItemId: accountData.appwriteItemId,
+          shareableId: accountData.shareableId,
         };
 
         return account;
       })
     );
 
-    const totalBanks = accounts.length;
-    const totalCurrentBalance = accounts.reduce((total, account) => {
-      return total + account.currentBalance;
+    const validAccounts = accounts.filter(Boolean);
+    const totalBanks = validAccounts.length;
+    const totalCurrentBalance = validAccounts.reduce((total, account) => {
+      return total + (account?.currentBalance || 0);
     }, 0);
 
-    return parseStringify({ data: accounts, totalBanks, totalCurrentBalance });
+    return parseStringify({
+      data: validAccounts,
+      totalBanks,
+      totalCurrentBalance,
+    });
   } catch (error) {
     console.error("An error occurred while getting the accounts:", error);
   }
 };
 
-// Get one bank account
+// ===== 获取单个银行账户详情（交易历史页用） =====
 export const getAccount = async ({ appwriteItemId }: getAccountProps) => {
   try {
-    // get bank from db
-    const bank = await getBank({ documentId: appwriteItemId });
+    // 从本地存储获取银行记录
+    const bank = getBankById(appwriteItemId);
 
-    // get account info from plaid
-    const accountsResponse = await plaidClient.accountsGet({
-      access_token: bank.accessToken,
-    });
-    const accountData = accountsResponse.data.accounts[0];
+    if (!bank) return null;
 
-    // get transfer transactions from appwrite
-    const transferTransactionsData = await getTransactionsByBankId({
-      bankId: bank.$id,
-    });
+    // 获取账户信息
+    const accountData = getAccountByAccessToken(bank.accessToken);
+
+    if (!accountData) return null;
+
+    // 获取转账交易（从 App 内转账的记录）
+    const transferTransactionsData = getTransactionsByBankId(bank.$id);
 
     const transferTransactions = transferTransactionsData.documents.map(
       (transferData: Transaction) => ({
@@ -92,31 +87,32 @@ export const getAccount = async ({ appwriteItemId }: getAccountProps) => {
       })
     );
 
-    // get institution info from plaid
-    const institution = await getInstitution({
-      institutionId: accountsResponse.data.item.institution_id!,
-    });
+    // 获取银行机构信息
+    const institution = getInstitution(accountData.institutionId);
 
-    const transactions = await getTransactions({
-      accessToken: bank?.accessToken,
-    });
+    // 获取银行流水
+    const allBankTransactions = getTransactionsByAccessToken(bank.accessToken);
 
     const account = {
-      id: accountData.account_id,
-      availableBalance: accountData.balances.available!,
-      currentBalance: accountData.balances.current!,
-      institutionId: institution.institution_id,
+      id: accountData.id,
+      availableBalance: accountData.availableBalance,
+      currentBalance: accountData.currentBalance,
+      institutionId: institution ? institution.institution_id : accountData.institutionId,
       name: accountData.name,
-      officialName: accountData.official_name,
-      mask: accountData.mask!,
+      officialName: accountData.officialName,
+      mask: accountData.mask,
       type: accountData.type as string,
-      subtype: accountData.subtype! as string,
+      subtype: accountData.subtype as string,
       appwriteItemId: bank.$id,
     };
 
-    // sort transactions by date such that the most recent transaction is first
-      const allTransactions = [...transactions, ...transferTransactions].sort(
-      (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+    // 合并交易并按日期排序（最新在前）
+    const allTransactions = [
+      ...allBankTransactions,
+      ...transferTransactions,
+    ].sort(
+      (a, b) =>
+        new Date(b.date).getTime() - new Date(a.date).getTime()
     );
 
     return parseStringify({
@@ -128,58 +124,33 @@ export const getAccount = async ({ appwriteItemId }: getAccountProps) => {
   }
 };
 
-// Get bank info
-export const getInstitution = async ({
+// ===== 获取银行机构信息（保留，但内部调用本地存储） =====
+export const getInstitutionById = async ({
   institutionId,
 }: getInstitutionProps) => {
   try {
-    const institutionResponse = await plaidClient.institutionsGetById({
-      institution_id: institutionId,
-      country_codes: ["US"] as CountryCode[],
-    });
-
-    const intitution = institutionResponse.data.institution;
-
-    return parseStringify(intitution);
+    const inst = getInstitution(institutionId);
+    return inst ? parseStringify(inst) : null;
   } catch (error) {
-    console.error("An error occurred while getting the accounts:", error);
+    console.error("An error occurred while getting the institution:", error);
   }
 };
 
-// Get transactions
+// ===== 获取交易流水 =====
 export const getTransactions = async ({
   accessToken,
 }: getTransactionsProps) => {
-  let hasMore = true;
-  let transactions: any = [];
-
   try {
-    // Iterate through each page of new transaction updates for item
-    while (hasMore) {
-      const response = await plaidClient.transactionsSync({
-        access_token: accessToken,
-      });
-
-      const data = response.data;
-
-      transactions = response.data.added.map((transaction) => ({
-        id: transaction.transaction_id,
-        name: transaction.name,
-        paymentChannel: transaction.payment_channel,
-        type: transaction.payment_channel,
-        accountId: transaction.account_id,
-        amount: transaction.amount,
-        pending: transaction.pending,
-        category: transaction.category ? transaction.category[0] : "",
-        date: transaction.date,
-        image: transaction.logo_url,
-      }));
-
-      hasMore = data.has_more;
-    }
-
-    return parseStringify(transactions);
+    const txns = getTransactionsByAccessToken(accessToken);
+    return parseStringify(txns);
   } catch (error) {
-    console.error("An error occurred while getting the accounts:", error);
+    console.error("An error occurred while getting transactions:", error);
   }
+};
+
+// ===== 创建转账（本地版本，替代 Plaid transfer API） =====
+export const createTransfer = async () => {
+  // 本地版不需要调用 Plaid transfer API
+  // 实际转账由 PaymentTransferForm 调用 executeTransfer 完成
+  return null;
 };
